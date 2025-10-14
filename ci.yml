@@ -1,0 +1,156 @@
+name: Spring Boot Microservices CI Pipeline (GCP with DevSecOps)
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      # Step 2: Set up JDK 11
+      - name: Set up JDK 11
+        uses: actions/setup-java@v3
+        with:
+          java-version: '11'
+          distribution: 'adoptopenjdk'
+
+      # Step 3: Cache Maven dependencies
+      - name: Cache Maven dependencies
+        uses: actions/cache@v3
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      # Step 4: Run application dependency scan using Trivy
+      # This scans the project directory for vulnerabilities in application dependencies (like Maven/pom.xml)
+      - name: Trivy File System Scan for dependencies
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs' # File System scan
+          security-checks: 'vuln' # Only check for vulnerabilities
+          severity: 'HIGH,CRITICAL' # Fail on HIGH or CRITICAL severity
+          ignore-unfixed: true # Ignore vulnerabilities that don't have a fix available
+          format: 'table'
+          exit-code: '1' # Fail the job if vulnerabilities are found
+
+      # Step 5: Build with Maven
+      - name: Build with Maven
+        run: mvn clean install -DskipTests
+
+      # Step 6: Run unit tests
+      - name: Run unit tests
+        run: mvn test
+
+---
+
+  dockerize-and-push:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    outputs:
+      # Define the image name as an output to be used by the deploy job
+      image_name: ${{ steps.set-image-name.outputs.image }}
+    steps:
+      # Step 1: Checkout repository again for Docker context
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      # Step 2: Set up Docker Buildx
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      # Step 3: Set up Google Cloud SDK and authenticate
+      - name: Set up Google Cloud SDK and authenticate
+        uses: google-github-actions/setup-gcloud@v0
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      # Step 4: Define Image Name
+      - name: Set image name output
+        id: set-image-name
+        run: |
+          IMAGE_NAME=gcr.io/${{ secrets.GCP_PROJECT_ID }}/your-microservice:${{ github.sha }}
+          echo "image=$IMAGE_NAME" >> $GITHUB_OUTPUT
+          
+      # Step 5: Build and push Docker image to Google Container Registry (GCR)
+      - name: Build and push Docker image
+        run: |
+          docker build -t ${{ steps.set-image-name.outputs.image }} .
+          # We push the image *before* scanning it to ensure the image exists in the registry for a clean scan
+          # If the scan fails, we can choose to delete it later, or simply not use it for deployment.
+          docker push ${{ steps.set-image-name.outputs.image }}
+
+      # Step 6: Run Trivy security scan on Docker image
+      - name: Run Trivy Docker Image scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.set-image-name.outputs.image }}
+          format: 'table'
+          severity: 'HIGH,CRITICAL' # Fail the job on HIGH or CRITICAL image vulnerabilities
+          exit-code: '1'
+
+---
+
+  # New Job: Deploy to Google Cloud Run
+  deploy-to-cloud-run:
+    runs-on: ubuntu-latest
+    needs: dockerize-and-push
+    steps:
+      # Step 1: Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      # Step 2: Set up Google Cloud SDK and authenticate
+      - name: Set up Google Cloud SDK and authenticate
+        uses: google-github-actions/setup-gcloud@v0
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      # Step 3: Deploy to Google Cloud Run
+      - name: Deploy to Google Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v0
+        with:
+          service: your-microservice-name # Change this to your desired service name
+          region: us-central1 			      # Change this to your desired region
+          image: ${{ needs.dockerize-and-push.outputs.image_name }}
+          # Use --allow-unauthenticated for public services, or remove/adjust for private
+          flags: --allow-unauthenticated
+
+---
+
+  notify:
+    runs-on: ubuntu-latest
+    # Wait for the new deploy job
+    needs: [build-and-test, dockerize-and-push, deploy-to-cloud-run]
+    # Configure the 'notify' job to run even if 'deploy-to-cloud-run' fails, 
+    # so it can send a failure notification.
+    if: always()
+    steps:
+      # Step 1: Notify Slack on success or failure
+      - name: Send Slack notification on completion
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          # Customize your message based on status
+          text: |
+            Spring Boot Microservice CI/CD completed with status: *${{ job.status }}*.
+            Service: your-microservice-name
+            Commit: ${{ github.sha }}
+          fields: workflow,job,commit,repo,ref,author,eventName
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
